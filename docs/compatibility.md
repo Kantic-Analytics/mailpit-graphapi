@@ -41,8 +41,10 @@ simulation: it does not permanently delete the Mailpit message.
 ## Reply drafts
 
 `createReply` stores a draft from the mailbox to the source's `Reply-To` (or
-sender), with the subject `RE: <source subject>`, `In-Reply-To`/`References`
-on the source and the source's `conversationId` (`X-Graph-Conversation-ID`).
+sender), with the subject `RE: <source subject>`, `In-Reply-To` on the source,
+`References` extending the source's own chain, and the source's
+`conversationId` (`X-Graph-Conversation-ID`). A source without any usable
+address answers `400 ErrorInvalidRecipients`.
 It answers `201` with `isDraft: true` and `parentFolderId: drafts`; an unknown
 source, or one that belongs to neither side of the `{user}` mailbox, answers
 `404 ErrorItemNotFound`. Optional `comment` and `message` fields fill the draft.
@@ -51,7 +53,15 @@ Mailpit messages are immutable. A `PATCH` that changes a draft's subject,
 body or recipients therefore stores a replacement copy (thread headers, tags
 and categories kept) and deletes the previous one. The draft keeps a stable
 Graph ID (`draft-…`, carried in `X-Graph-Draft-ID`), so every later request
-addresses the current copy, like an Exchange immutable ID. Content updates on
+addresses the current copy, like an Exchange immutable ID. Each copy carries a
+revision (`X-Graph-Draft-Revision`); the copy is stored before the previous one
+is deleted, and updates of one draft are serialised. A failed copy leaves the
+draft unchanged; a failed deletion leaves an older revision that listings hide
+and the next request on the draft deletes. A draft is rewritten only through
+its own mailbox (sent from it, in Drafts).
+
+`GET`, `GET …/$value` and `PATCH` of a message that belongs to neither side of
+the `{user}` mailbox answer `404 ErrorItemNotFound`. Content updates on
 a message that is not a draft answer `400 ErrorInvalidPropertyUpdateSentMessage`.
 Neither route sends: no message is tagged `graph-sent`.
 

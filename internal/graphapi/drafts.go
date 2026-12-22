@@ -5,7 +5,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Kantic-Analytics/mailpit-graphapi/internal/mailpit"
 )
@@ -15,6 +18,11 @@ import (
 // replacement copy; the Graph ID survives the replacement, like an Exchange
 // immutable ID.
 const draftIDHeader = "X-Graph-Draft-ID"
+
+// draftRevisionHeader numbers the successive copies of one draft. When a
+// replacement could not delete its predecessor, the highest revision is the
+// draft; older copies are hidden and removed on the next resolution.
+const draftRevisionHeader = "X-Graph-Draft-Revision"
 
 // draftIDPrefix marks Graph IDs minted by createReply; it only makes them
 // recognisable in Mailpit's UI and logs.
@@ -40,20 +48,48 @@ func graphID(m mailpit.MessageSummary, headers map[string][]string) string {
 	return m.ID
 }
 
+type draftCopy struct {
+	summary  mailpit.MessageSummary
+	revision int
+}
+
+// newest orders copies of one draft: highest revision, then latest creation.
+func newest(copies []draftCopy) {
+	sort.SliceStable(copies, func(i, j int) bool {
+		if copies[i].revision != copies[j].revision {
+			return copies[i].revision > copies[j].revision
+		}
+		return copies[i].summary.Created.After(copies[j].summary.Created)
+	})
+}
+
+func revisionOf(headers map[string][]string) int {
+	n, _ := strconv.Atoi(strings.TrimSpace(firstHeader(headers, draftRevisionHeader)))
+	return n
+}
+
+// lockDraft serialises the operations on one Graph ID.
+func (s *Server) lockDraft(id string) func() {
+	v, _ := s.draftLocks.LoadOrStore(id, &sync.Mutex{})
+	m := v.(*sync.Mutex)
+	m.Lock()
+	return m.Unlock
+}
+
 // resolveID maps a Graph ID to the Mailpit database ID that currently holds
-// the message: the same ID for an untouched message, the current copy for a
+// the message: the same ID for an untouched message, the newest copy for a
 // draft whose content a PATCH replaced (matched by its stable draft ID).
+// Older copies left by a failed deletion are removed, best effort.
 func (s *Server) resolveID(r *http.Request, id string) (string, error) {
 	all, err := s.allMessages(r)
 	if err != nil {
 		return "", err
 	}
+	var copies []draftCopy
 	for _, m := range all {
-		if m.ID == id {
+		if m.ID == id && !hasTag(m.Tags, "graph-draft") {
 			return id, nil
 		}
-	}
-	for _, m := range all {
 		if !hasTag(m.Tags, "graph-draft") {
 			continue
 		}
@@ -61,11 +97,69 @@ func (s *Server) resolveID(r *http.Request, id string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if firstHeader(headers, draftIDHeader) == id {
-			return m.ID, nil
+		if m.ID == id && firstHeader(headers, draftIDHeader) == "" || firstHeader(headers, draftIDHeader) == id {
+			copies = append(copies, draftCopy{summary: m, revision: revisionOf(headers)})
 		}
 	}
-	return "", mailpit.ErrNotFound
+	if len(copies) == 0 {
+		return "", mailpit.ErrNotFound
+	}
+	newest(copies)
+	for _, stale := range copies[1:] {
+		if err := s.mp.Delete(r.Context(), []string{stale.summary.ID}); err != nil {
+			s.log.Warn("stale draft copy not deleted", "error", err)
+		}
+	}
+	return copies[0].summary.ID, nil
+}
+
+// withoutStaleDraftCopies hides every copy of a draft but the newest from a
+// listing, so a failed deletion never shows the same draft twice.
+func (s *Server) withoutStaleDraftCopies(r *http.Request, all []mailpit.MessageSummary, headersByID map[string]map[string][]string) ([]mailpit.MessageSummary, error) {
+	groups := map[string][]draftCopy{}
+	for _, m := range all {
+		if !hasTag(m.Tags, "graph-draft") {
+			continue
+		}
+		headers, err := s.mp.Headers(r.Context(), m.ID)
+		if err != nil {
+			return nil, err
+		}
+		headersByID[m.ID] = headers
+		key := graphID(m, headers)
+		groups[key] = append(groups[key], draftCopy{summary: m, revision: revisionOf(headers)})
+	}
+	stale := map[string]bool{}
+	for _, copies := range groups {
+		newest(copies)
+		for _, c := range copies[1:] {
+			stale[c.summary.ID] = true
+		}
+	}
+	if len(stale) == 0 {
+		return all, nil
+	}
+	out := make([]mailpit.MessageSummary, 0, len(all)-len(stale))
+	for _, m := range all {
+		if !stale[m.ID] {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+// ownedID resolves a Graph ID and refuses, as not found, a message that does
+// not belong to the mailbox of the URL in the given folder scope.
+func (s *Server) ownedID(r *http.Request, mailbox, id, folder string) (string, error) {
+	resolved, err := s.resolveID(r, id)
+	if err != nil {
+		return "", err
+	}
+	m, err := s.findSummary(r, resolved)
+	if err != nil || !s.matchesFolder(m, mailbox, folder) {
+		return "", mailpit.ErrNotFound
+	}
+	return resolved, nil
 }
 
 // itemError answers 404 ErrorItemNotFound for a missing message, like Graph,
@@ -121,10 +215,17 @@ func (s *Server) createReply(w http.ResponseWriter, r *http.Request, mailbox, id
 			to = append(to, mailpit.SendAddress{Name: recipient.Name, Email: recipient.Address})
 		}
 	}
-	messageID := source.MessageID
-	if values := headers["Message-ID"]; messageID == "" && len(values) > 0 {
-		messageID = values[0]
+	if len(to) == 0 {
+		graphError(w, http.StatusBadRequest, "ErrorInvalidRecipients", "Source message has no reply recipient")
+		return
 	}
+	// RFC 5322 threading: In-Reply-To names the source, References extends
+	// the source's own chain with it.
+	messageID := strings.TrimSpace(firstHeader(headers, "Message-ID"))
+	if messageID == "" && source.MessageID != "" {
+		messageID = "<" + strings.Trim(source.MessageID, "<>") + ">"
+	}
+	references := strings.TrimSpace(strings.Join(append(strings.Fields(firstHeader(headers, "References")), messageID), " "))
 	draftID, err := newDraftID()
 	if err != nil {
 		s.upstreamError(w, err)
@@ -134,7 +235,7 @@ func (s *Server) createReply(w http.ResponseWriter, r *http.Request, mailbox, id
 	req := mailpit.SendRequest{
 		From: mailpit.SendAddress{Email: mailbox}, To: to, Subject: "RE: " + source.Subject, Text: input.Comment,
 		Headers: map[string]string{
-			"In-Reply-To": messageID, "References": messageID,
+			"In-Reply-To": messageID, "References": references,
 			"X-Graph-Conversation-ID": conversation, draftIDHeader: draftID,
 		},
 		Tags: []string{"graph-draft"},
@@ -216,16 +317,19 @@ func (p draftPatch) changesContent() bool {
 	return p.Subject != nil || p.Body != nil || p.ToRecipients != nil || p.CcRecipients != nil || p.BccRecipients != nil
 }
 
-// replaceDraft stores the draft's new content as a replacement Mailpit copy,
-// keeping its thread headers, stable draft ID, tags (with categories replaced
-// when given) and read state, then deletes the previous copy. It returns the
-// new Mailpit ID. Nothing is sent.
-func (s *Server) replaceDraft(r *http.Request, mailbox, mailpitID string, patch draftPatch, categories []string) (string, error) {
-	current, err := s.mp.Get(r.Context(), mailpitID)
+// replaceDraft stores the draft's new content as a replacement Mailpit copy
+// with the next revision, keeping its thread headers, stable draft ID, tags
+// (with categories replaced when given) and read state, then deletes the
+// previous copy. The copy is written before the deletion, so a failure never
+// loses the draft: a failed copy leaves the previous one untouched, a failed
+// deletion leaves an older revision that resolveID and the listings hide and
+// remove. The caller holds the draft's lock. Nothing is sent.
+func (s *Server) replaceDraft(r *http.Request, mailbox string, current mailpit.MessageSummary, patch draftPatch, categories []string) (string, error) {
+	full, err := s.mp.Get(r.Context(), current.ID)
 	if err != nil {
 		return "", err
 	}
-	headers, err := s.mp.Headers(r.Context(), mailpitID)
+	headers, err := s.mp.Headers(r.Context(), current.ID)
 	if err != nil {
 		return "", err
 	}
@@ -234,8 +338,8 @@ func (s *Server) replaceDraft(r *http.Request, mailbox, mailpitID string, patch 
 		tags = replaceCategoryTags(tags, categories)
 	}
 	req := mailpit.SendRequest{
-		From: mailpit.SendAddress{Email: mailbox}, Subject: current.Subject, Text: current.Text, HTML: current.HTML,
-		To: summaryAddresses(current.To), Cc: summaryAddresses(current.Cc), Bcc: addressStrings(current.Bcc),
+		From: mailpit.SendAddress{Email: mailbox}, Subject: full.Subject, Text: full.Text, HTML: full.HTML,
+		To: summaryAddresses(full.To), Cc: summaryAddresses(full.Cc), Bcc: addressStrings(full.Bcc),
 		Headers: map[string]string{}, Tags: unique(append(tags, "graph-draft")),
 	}
 	for _, name := range threadHeaders {
@@ -246,11 +350,12 @@ func (s *Server) replaceDraft(r *http.Request, mailbox, mailpitID string, patch 
 	if _, ok := req.Headers[draftIDHeader]; !ok {
 		// A draft created by POST /messages keeps its first Mailpit ID as
 		// its stable Graph ID once its content is replaced.
-		req.Headers[draftIDHeader] = mailpitID
+		req.Headers[draftIDHeader] = current.ID
 	}
 	if req.Headers["X-Graph-Conversation-ID"] == "" {
 		req.Headers["X-Graph-Conversation-ID"] = conversationIDFor(current.MessageID, headers)
 	}
+	req.Headers[draftRevisionHeader] = strconv.Itoa(revisionOf(headers) + 1)
 	input := &graphMessageInput{ToRecipients: patch.ToRecipients, CcRecipients: patch.CcRecipients, BccRecipients: patch.BccRecipients}
 	if patch.Subject != nil {
 		input.Subject = *patch.Subject
@@ -267,8 +372,15 @@ func (s *Server) replaceDraft(r *http.Request, mailbox, mailpitID string, patch 
 	if err != nil {
 		return "", err
 	}
-	if err := s.mp.Delete(r.Context(), []string{mailpitID}); err != nil {
-		return "", err
+	// The read state is the summary's, captured before the full read above
+	// (Mailpit's full-message endpoint marks a message read).
+	if err := s.mp.SetRead(r.Context(), newID, current.Read); err != nil {
+		s.log.Warn("draft read state not restored", "error", err)
+	}
+	if err := s.mp.Delete(r.Context(), []string{current.ID}); err != nil {
+		// The new revision is stored and wins; the older copy is hidden and
+		// removed on the next resolution.
+		s.log.Warn("previous draft copy not deleted", "error", err)
 	}
 	return newID, nil
 }

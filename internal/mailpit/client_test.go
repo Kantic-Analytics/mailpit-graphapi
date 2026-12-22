@@ -80,3 +80,18 @@ func TestNotFoundIsTyped(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// An empty ID list would delete every Mailpit message: it is refused before
+// any request.
+func TestDeleteRefusesAnEmptyList(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+	client, _ := New(server.URL, nil)
+	for _, ids := range [][]string{nil, {}, {" "}} {
+		if err := client.Delete(context.Background(), ids); err == nil {
+			t.Fatalf("Delete(%q) accepted", ids)
+		}
+	}
+}

@@ -151,6 +151,15 @@ func (c *Client) Send(ctx context.Context, message SendRequest) (string, error) 
 // to replace a draft whose content a Graph PATCH changed: Mailpit messages are
 // immutable, so a draft update stores a new copy and deletes the old one.
 func (c *Client) Delete(ctx context.Context, ids []string) error {
+	// Mailpit deletes EVERY message when the ID list is empty: refuse it.
+	if len(ids) == 0 {
+		return errors.New("Mailpit delete: no message ID")
+	}
+	for _, id := range ids {
+		if strings.TrimSpace(id) == "" {
+			return errors.New("Mailpit delete: empty message ID")
+		}
+	}
 	_, err := c.do(ctx, http.MethodDelete, "/api/v1/messages", map[string]any{"IDs": ids}, "application/json")
 	return err
 }

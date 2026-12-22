@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Kantic-Analytics/mailpit-graphapi/internal/mailpit"
@@ -56,6 +57,8 @@ type Server struct {
 	secret  string
 	folders []string
 	log     *slog.Logger
+	// draftLocks serialises the copy-then-delete replacement of one draft.
+	draftLocks sync.Map
 }
 
 func New(mp Mailpit, cfg Config) *Server {
@@ -176,9 +179,9 @@ func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
 	case len(tail) == 1 && tail[0] == "messages" && r.Method == http.MethodGet:
 		s.list(w, r, mailbox, "all")
 	case len(tail) == 2 && tail[0] == "messages" && r.Method == http.MethodGet:
-		s.get(w, r, tail[1])
+		s.get(w, r, mailbox, tail[1])
 	case len(tail) == 3 && tail[0] == "messages" && tail[2] == "$value" && r.Method == http.MethodGet:
-		s.raw(w, r, tail[1])
+		s.raw(w, r, mailbox, tail[1])
 	case len(tail) == 2 && tail[0] == "messages" && r.Method == http.MethodPatch:
 		s.patch(w, r, mailbox, tail[1])
 	case len(tail) == 3 && tail[0] == "messages" && tail[2] == "move" && r.Method == http.MethodPost:
@@ -343,6 +346,11 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request, mailbox, folder st
 	}
 	filtered := make([]mailpit.MessageSummary, 0, len(all))
 	headersByID := make(map[string]map[string][]string)
+	all, err = s.withoutStaleDraftCopies(r, all, headersByID)
+	if err != nil {
+		s.upstreamError(w, err)
+		return
+	}
 	conversation := filterConversation(r.URL.Query().Get("$filter"))
 	for _, m := range all {
 		if !s.matchesFolder(m, mailbox, folder) {
@@ -407,8 +415,8 @@ func (s *Server) allMessages(r *http.Request) ([]mailpit.MessageSummary, error) 
 	}
 }
 
-func (s *Server) get(w http.ResponseWriter, r *http.Request, id string) {
-	id, err := s.resolveID(r, id)
+func (s *Server) get(w http.ResponseWriter, r *http.Request, mailbox, id string) {
+	id, err := s.ownedID(r, mailbox, id, "all")
 	if err != nil {
 		s.itemError(w, err)
 		return
@@ -452,8 +460,8 @@ func (s *Server) findSummary(r *http.Request, id string) (mailpit.MessageSummary
 	return mailpit.MessageSummary{}, fmt.Errorf("message %q not found", id)
 }
 
-func (s *Server) raw(w http.ResponseWriter, r *http.Request, id string) {
-	id, err := s.resolveID(r, id)
+func (s *Server) raw(w http.ResponseWriter, r *http.Request, mailbox, id string) {
+	id, err := s.ownedID(r, mailbox, id, "all")
 	if err != nil {
 		s.itemError(w, err)
 		return
@@ -480,7 +488,11 @@ func (s *Server) patch(w http.ResponseWriter, r *http.Request, mailbox, id strin
 	if err := decodeBody(w, r, &body); err != nil {
 		return
 	}
-	id, err := s.resolveID(r, id)
+	// The whole update of one Graph ID is serialised: a draft replacement is
+	// a copy followed by a deletion and must not interleave with another.
+	defer s.lockDraft(id)()
+	// A message of another mailbox is not found, like in Graph.
+	id, err := s.ownedID(r, mailbox, id, "all")
 	if err != nil {
 		s.itemError(w, err)
 		return
@@ -496,7 +508,12 @@ func (s *Server) patch(w http.ResponseWriter, r *http.Request, mailbox, id strin
 				"Only a draft's subject, body and recipients can be updated")
 			return
 		}
-		if id, err = s.replaceDraft(r, mailbox, id, body.draftPatch, body.Categories); err != nil {
+		// Only a draft of this mailbox (sent from it, in Drafts) is rewritten.
+		if !s.matchesFolder(current, mailbox, "drafts") {
+			s.itemError(w, mailpit.ErrNotFound)
+			return
+		}
+		if id, err = s.replaceDraft(r, mailbox, current, body.draftPatch, body.Categories); err != nil {
 			s.itemError(w, err)
 			return
 		}
