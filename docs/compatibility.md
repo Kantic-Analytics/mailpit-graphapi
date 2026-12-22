@@ -13,7 +13,8 @@ base is `/v1.0`; `{user}` is an email address and `{id}` is a Mailpit database I
 | `GET /users/{user}/messages` | Supported | messages addressed to/from user |
 | `GET /users/{user}/messages/{id}` | Supported | message + headers |
 | `GET /users/{user}/messages/{id}/$value` | Supported | raw RFC 822 source |
-| `PATCH /users/{user}/messages/{id}` | Supported | read state and UTF-8-safe category tags |
+| `PATCH /users/{user}/messages/{id}` | Supported | read state and UTF-8-safe category tags; on a draft only, `subject`, `body`, `toRecipients`, `ccRecipients`, `bccRecipients` (replacement copy, stable ID) |
+| `POST /users/{user}/messages/{id}/createReply` | Supported | reply draft tagged `graph-draft` in the source conversation; nothing is sent |
 | `POST /users/{user}/messages/{id}/move` | Supported | inbox, drafts, sentitems, deleteditems, configured folders |
 | `POST /users/{user}/messages` | Supported | captured message tagged `graph-draft` |
 | `POST /users/{user}/sendMail` | Supported | captured message tagged `graph-sent` |
@@ -37,11 +38,29 @@ another folder, including Inbox, removes the Deleted Items tag while preserving
 category tags, read state, and the Mailpit message ID. This is a folder-state
 simulation: it does not permanently delete the Mailpit message.
 
+## Reply drafts
+
+`createReply` stores a draft from the mailbox to the source's `Reply-To` (or
+sender), with the subject `RE: <source subject>`, `In-Reply-To`/`References`
+on the source and the source's `conversationId` (`X-Graph-Conversation-ID`).
+It answers `201` with `isDraft: true` and `parentFolderId: drafts`; an unknown
+source, or one that belongs to neither side of the `{user}` mailbox, answers
+`404 ErrorItemNotFound`. Optional `comment` and `message` fields fill the draft.
+
+Mailpit messages are immutable. A `PATCH` that changes a draft's subject,
+body or recipients therefore stores a replacement copy (thread headers, tags
+and categories kept) and deletes the previous one. The draft keeps a stable
+Graph ID (`draft-…`, carried in `X-Graph-Draft-ID`), so every later request
+addresses the current copy, like an Exchange immutable ID. Content updates on
+a message that is not a draft answer `400 ErrorInvalidPropertyUpdateSentMessage`.
+Neither route sends: no message is tagged `graph-sent`.
+
 ## Field mapping
 
 | Microsoft Graph | Mailpit |
 |---|---|
-| `id` | database `ID` |
+| `id` | database `ID`, or the stable `X-Graph-Draft-ID` of a reply draft |
+| `isDraft` | `graph-draft` tag |
 | `internetMessageId` | `MessageID` |
 | `receivedDateTime` | `Created` / `Date` |
 | `isRead` | `Read` |

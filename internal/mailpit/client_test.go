@@ -3,6 +3,7 @@ package mailpit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -46,5 +47,36 @@ func TestSendDecodesID(t *testing.T) {
 	id, err := client.Send(context.Background(), SendRequest{From: SendAddress{Email: "sender@example.test"}})
 	if err != nil || id != "mailpit-id" {
 		t.Fatalf("id=%q err=%v", id, err)
+	}
+}
+
+func TestDeleteUsesMailpitContract(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete || r.URL.Path != "/api/v1/messages" {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		var body struct {
+			IDs []string `json:"IDs"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.IDs) != 1 || body.IDs[0] != "abc" {
+			t.Fatalf("unexpected body: %#v %v", body, err)
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+	client, _ := New(server.URL, nil)
+	if err := client.Delete(context.Background(), []string{"abc"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNotFoundIsTyped(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "not found", http.StatusNotFound)
+	}))
+	defer server.Close()
+	client, _ := New(server.URL, nil)
+	if _, err := client.Get(context.Background(), "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v", err)
 	}
 }
