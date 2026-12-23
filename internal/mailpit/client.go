@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,9 @@ import (
 	"strings"
 	"time"
 )
+
+// ErrNotFound reports a Mailpit 404: the message does not exist.
+var ErrNotFound = errors.New("Mailpit message not found")
 
 type Address struct {
 	Name    string `json:"Name"`
@@ -143,6 +147,23 @@ func (c *Client) Send(ctx context.Context, message SendRequest) (string, error) 
 	return out.ID, err
 }
 
+// Delete permanently removes messages from the Mailpit store. It is used only
+// to replace a draft whose content a Graph PATCH changed: Mailpit messages are
+// immutable, so a draft update stores a new copy and deletes the old one.
+func (c *Client) Delete(ctx context.Context, ids []string) error {
+	// Mailpit deletes EVERY message when the ID list is empty: refuse it.
+	if len(ids) == 0 {
+		return errors.New("Mailpit delete: no message ID")
+	}
+	for _, id := range ids {
+		if strings.TrimSpace(id) == "" {
+			return errors.New("Mailpit delete: empty message ID")
+		}
+	}
+	_, err := c.do(ctx, http.MethodDelete, "/api/v1/messages", map[string]any{"IDs": ids}, "application/json")
+	return err
+}
+
 func (c *Client) Ready(ctx context.Context) error {
 	_, err := c.do(ctx, http.MethodGet, "/api/v1/info", nil, "")
 	return err
@@ -184,6 +205,9 @@ func (c *Client) do(ctx context.Context, method, path string, body any, contentT
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, path)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("Mailpit returned %s: %s", resp.Status, strings.TrimSpace(string(b)))

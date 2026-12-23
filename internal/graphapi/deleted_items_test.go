@@ -84,7 +84,8 @@ func (f *deletedItemsMailpit) Send(context.Context, mailpit.SendRequest) (string
 	f.sends++
 	return "", nil
 }
-func (*deletedItemsMailpit) Ready(context.Context) error { return nil }
+func (*deletedItemsMailpit) Ready(context.Context) error            { return nil }
+func (*deletedItemsMailpit) Delete(context.Context, []string) error { return nil }
 
 func deletedItemSummary(id, mailbox string, read bool, tags []string) mailpit.MessageSummary {
 	return mailpit.MessageSummary{

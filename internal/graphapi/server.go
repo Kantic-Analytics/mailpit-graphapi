@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Kantic-Analytics/mailpit-graphapi/internal/mailpit"
@@ -37,6 +38,7 @@ type Mailpit interface {
 	SetRead(ctx context.Context, id string, read bool) error
 	SetTags(ctx context.Context, id string, tags []string) error
 	Send(ctx context.Context, message mailpit.SendRequest) (string, error)
+	Delete(ctx context.Context, ids []string) error
 	Ready(ctx context.Context) error
 }
 
@@ -55,6 +57,8 @@ type Server struct {
 	secret  string
 	folders []string
 	log     *slog.Logger
+	// draftLocks serialises the copy-then-delete replacement of one draft.
+	draftLocks sync.Map
 }
 
 func New(mp Mailpit, cfg Config) *Server {
@@ -175,13 +179,15 @@ func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
 	case len(tail) == 1 && tail[0] == "messages" && r.Method == http.MethodGet:
 		s.list(w, r, mailbox, "all")
 	case len(tail) == 2 && tail[0] == "messages" && r.Method == http.MethodGet:
-		s.get(w, r, tail[1])
+		s.get(w, r, mailbox, tail[1])
 	case len(tail) == 3 && tail[0] == "messages" && tail[2] == "$value" && r.Method == http.MethodGet:
-		s.raw(w, r, tail[1])
+		s.raw(w, r, mailbox, tail[1])
 	case len(tail) == 2 && tail[0] == "messages" && r.Method == http.MethodPatch:
-		s.patch(w, r, tail[1])
+		s.patch(w, r, mailbox, tail[1])
 	case len(tail) == 3 && tail[0] == "messages" && tail[2] == "move" && r.Method == http.MethodPost:
 		s.move(w, r, tail[1])
+	case len(tail) == 3 && tail[0] == "messages" && tail[2] == "createReply" && r.Method == http.MethodPost:
+		s.createReply(w, r, mailbox, tail[1])
 	case len(tail) == 3 && tail[0] == "messages" && tail[2] == "reply" && r.Method == http.MethodPost:
 		s.reply(w, r, mailbox, tail[1])
 	case len(tail) == 1 && tail[0] == "messages" && r.Method == http.MethodPost:
@@ -205,6 +211,12 @@ func (s *Server) move(w http.ResponseWriter, r *http.Request, id string) {
 		graphError(w, http.StatusNotFound, "ErrorItemNotFound", "Unknown mail folder")
 		return
 	}
+	graphMessageID := id
+	id, err := s.resolveID(r, id)
+	if err != nil {
+		s.itemError(w, err)
+		return
+	}
 	message, err := s.findSummary(r, id)
 	if err != nil {
 		s.upstreamError(w, err)
@@ -226,7 +238,7 @@ func (s *Server) move(w http.ResponseWriter, r *http.Request, id string) {
 		s.upstreamError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "parentFolderId": s.folderID(folder)})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": graphMessageID, "parentFolderId": s.folderID(folder)})
 }
 
 func (s *Server) normalizedFolder(folder string) string {
@@ -334,6 +346,11 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request, mailbox, folder st
 	}
 	filtered := make([]mailpit.MessageSummary, 0, len(all))
 	headersByID := make(map[string]map[string][]string)
+	all, err = s.withoutStaleDraftCopies(r, all, headersByID)
+	if err != nil {
+		s.upstreamError(w, err)
+		return
+	}
 	conversation := filterConversation(r.URL.Query().Get("$filter"))
 	for _, m := range all {
 		if !s.matchesFolder(m, mailbox, folder) {
@@ -398,7 +415,12 @@ func (s *Server) allMessages(r *http.Request) ([]mailpit.MessageSummary, error) 
 	}
 }
 
-func (s *Server) get(w http.ResponseWriter, r *http.Request, id string) {
+func (s *Server) get(w http.ResponseWriter, r *http.Request, mailbox, id string) {
+	id, err := s.ownedID(r, mailbox, id, "all")
+	if err != nil {
+		s.itemError(w, err)
+		return
+	}
 	// Mailpit's full-message endpoint marks a message as read. Metadata-only
 	// Graph requests are answered from the list endpoint to preserve Graph's
 	// non-mutating GET semantics.
@@ -418,7 +440,7 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	m, err := s.mp.Get(r.Context(), id)
 	if err != nil {
-		s.upstreamError(w, err)
+		s.itemError(w, err)
 		return
 	}
 	headers, _ := s.mp.Headers(r.Context(), id)
@@ -438,7 +460,12 @@ func (s *Server) findSummary(r *http.Request, id string) (mailpit.MessageSummary
 	return mailpit.MessageSummary{}, fmt.Errorf("message %q not found", id)
 }
 
-func (s *Server) raw(w http.ResponseWriter, r *http.Request, id string) {
+func (s *Server) raw(w http.ResponseWriter, r *http.Request, mailbox, id string) {
+	id, err := s.ownedID(r, mailbox, id, "all")
+	if err != nil {
+		s.itemError(w, err)
+		return
+	}
 	b, err := s.mp.Raw(r.Context(), id)
 	if err != nil {
 		s.upstreamError(w, err)
@@ -449,13 +476,48 @@ func (s *Server) raw(w http.ResponseWriter, r *http.Request, id string) {
 	_, _ = w.Write(b)
 }
 
-func (s *Server) patch(w http.ResponseWriter, r *http.Request, id string) {
+// patch updates read state and categories of any message and, on a draft
+// only, its subject, body and recipients (Graph refuses content updates on a
+// received or sent message). Nothing is sent.
+func (s *Server) patch(w http.ResponseWriter, r *http.Request, mailbox, id string) {
 	var body struct {
 		IsRead     *bool    `json:"isRead"`
 		Categories []string `json:"categories"`
+		draftPatch
 	}
 	if err := decodeBody(w, r, &body); err != nil {
 		return
+	}
+	// The whole update of one Graph ID is serialised: a draft replacement is
+	// a copy followed by a deletion and must not interleave with another.
+	defer s.lockDraft(id)()
+	// A message of another mailbox is not found, like in Graph.
+	id, err := s.ownedID(r, mailbox, id, "all")
+	if err != nil {
+		s.itemError(w, err)
+		return
+	}
+	if body.changesContent() {
+		current, err := s.findSummary(r, id)
+		if err != nil {
+			s.itemError(w, mailpit.ErrNotFound)
+			return
+		}
+		if !hasTag(current.Tags, "graph-draft") {
+			graphError(w, http.StatusBadRequest, "ErrorInvalidPropertyUpdateSentMessage",
+				"Only a draft's subject, body and recipients can be updated")
+			return
+		}
+		// Only a draft of this mailbox (sent from it, in Drafts) is rewritten.
+		if !s.matchesFolder(current, mailbox, "drafts") {
+			s.itemError(w, mailpit.ErrNotFound)
+			return
+		}
+		if id, err = s.replaceDraft(r, mailbox, current, body.draftPatch, body.Categories); err != nil {
+			s.itemError(w, err)
+			return
+		}
+		body.Categories = nil
 	}
 	if body.IsRead != nil {
 		if err := s.mp.SetRead(r.Context(), id, *body.IsRead); err != nil {
@@ -624,7 +686,7 @@ func emailStrings(in []graphRecipient) []string {
 func summaryToGraph(m mailpit.MessageSummary, headers map[string][]string, parentFolderID string) map[string]any {
 	conversation := conversationIDFor(m.MessageID, headers)
 	return map[string]any{
-		"id": m.ID, "internetMessageId": m.MessageID, "conversationId": conversation,
+		"id": graphID(m, headers), "internetMessageId": m.MessageID, "conversationId": conversation, "isDraft": hasTag(m.Tags, "graph-draft"),
 		"subject": m.Subject, "bodyPreview": m.Snippet, "receivedDateTime": m.Created,
 		"sentDateTime": m.Created, "isRead": m.Read, "hasAttachments": m.Attachments > 0,
 		"categories": categoriesFromTags(m.Tags), "parentFolderId": parentFolderID, "flag": map[string]string{"flagStatus": "notFlagged"},
@@ -639,7 +701,7 @@ func fullToGraph(m mailpit.Message, headers map[string][]string) map[string]any 
 		bodyType, body = "html", m.HTML
 	}
 	conversation := conversationIDFor(m.MessageID, headers)
-	out := map[string]any{"id": m.ID, "internetMessageId": m.MessageID, "conversationId": conversation, "subject": m.Subject, "body": map[string]string{"contentType": bodyType, "content": body}, "bodyPreview": preview(m.Text), "receivedDateTime": m.Date, "sentDateTime": m.Date, "hasAttachments": len(m.Attachments) > 0, "categories": categoriesFromTags(m.Tags), "from": graphAddress(m.From), "sender": graphAddress(m.From), "toRecipients": graphAddresses(m.To), "ccRecipients": graphAddresses(m.Cc), "bccRecipients": graphAddresses(m.Bcc), "replyTo": graphAddresses(m.ReplyTo)}
+	out := map[string]any{"id": graphID(mailpit.MessageSummary{ID: m.ID}, headers), "isDraft": hasTag(m.Tags, "graph-draft"), "internetMessageId": m.MessageID, "conversationId": conversation, "subject": m.Subject, "body": map[string]string{"contentType": bodyType, "content": body}, "bodyPreview": preview(m.Text), "receivedDateTime": m.Date, "sentDateTime": m.Date, "hasAttachments": len(m.Attachments) > 0, "categories": categoriesFromTags(m.Tags), "from": graphAddress(m.From), "sender": graphAddress(m.From), "toRecipients": graphAddresses(m.To), "ccRecipients": graphAddresses(m.Cc), "bccRecipients": graphAddresses(m.Bcc), "replyTo": graphAddresses(m.ReplyTo)}
 	out["internetMessageHeaders"] = graphHeaderList(headers)
 	return out
 }

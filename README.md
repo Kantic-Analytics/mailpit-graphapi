@@ -25,6 +25,9 @@ email to the internet.
 - stores Graph state only in readable ASCII tags such as
   `Categorie - A traiter par un humain` and `Dossier - SAV`;
 - captures Graph `sendMail`, threaded reply calls and draft creation in Mailpit;
+- creates reply drafts with `createReply` in the source conversation and lets
+  `PATCH` update a draft's subject, body, recipients and categories, without
+  sending anything;
 - never contacts Microsoft Graph and never relays mail itself.
 
 Mailpit does not currently expose an in-process plugin API. This project is

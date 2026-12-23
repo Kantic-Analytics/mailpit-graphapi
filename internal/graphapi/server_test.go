@@ -51,7 +51,8 @@ func (f *fakeMailpit) Send(_ context.Context, m mailpit.SendRequest) (string, er
 	f.sent = m
 	return "new-id", nil
 }
-func (f *fakeMailpit) Ready(context.Context) error { return nil }
+func (f *fakeMailpit) Ready(context.Context) error            { return nil }
+func (f *fakeMailpit) Delete(context.Context, []string) error { return nil }
 
 func TestOAuthAndList(t *testing.T) {
 	fake := &fakeMailpit{messages: []mailpit.MessageSummary{{ID: "one", MessageID: "<one@example.test>", To: []mailpit.Address{{Address: "box@example.test"}}, Created: time.Now(), Subject: "Hello"}}}
